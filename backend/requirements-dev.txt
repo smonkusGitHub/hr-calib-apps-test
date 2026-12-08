@@ -1,0 +1,4 @@
+# Test and development tools. Never installed in production: the deploy workflow and the package
+# use backend/requirements.txt only. Install with: python -m pip install -r backend/requirements-dev.txt
+-r requirements.txt
+pytest==9.0.3

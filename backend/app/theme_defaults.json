@@ -1,0 +1,19 @@
+{
+  "canvas": "#F1F3F5",
+  "surface": "#FFFFFF",
+  "surfaceMuted": "#F8F9FA",
+  "text": "#090D46",
+  "mutedText": "#5D687B",
+  "primary": "#090D46",
+  "primaryText": "#FFDD00",
+  "accent": "#0A5CC7",
+  "border": "#E3E7EF",
+  "changeBackground": "#F0EAFF",
+  "changeBorder": "#CDB6F2",
+  "changeText": "#4C3678",
+  "rating1": "#7B868C",
+  "rating2": "#090D46",
+  "rating3": "#0A5CC7",
+  "rating4": "#FFDD00",
+  "rating5": "#712B90"
+}

@@ -1,0 +1,200 @@
+name: Deploy production
+# Builds one tested package and deploys it to the CPA landing zone App Service.
+# FastAPI serves the SPA and /api from one origin, so only app-web is deployed.
+# Prerequisites (identity, runner, app settings) are in AZURE_COMPANY_DEPLOYMENT.md.
+# Started by hand only (Actions > Deploy production > Run workflow); pushing to main doesn't deploy.
+# The runners may not reach the database, so an administrator applies the schema upgrade
+# (database/upgrades) while the run pauses at the production-database approval.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false # never interrupt a deployment part-way through
+env:
+  PYTHON_VERSION: '3.12' # must match the App Service runtime (PYTHON|3.12)
+  PACKAGE_NAME: calibration-company.zip
+jobs:
+  validate:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: validate
+    runs-on:
+      group: cpaaustralia-private-runner-group
+      labels: cpaaustralia-private-linux-x64
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+      - name: Install pinned Python dependencies for Linux App Service
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --no-cache-dir --only-binary=:all: \
+            --platform manylinux_2_28_x86_64 --platform manylinux_2_17_x86_64 --platform manylinux2014_x86_64 \
+            --python-version "$PYTHON_VERSION" --implementation cp \
+            --target "$RUNNER_TEMP/python_packages" -r backend/requirements.txt
+      - name: Check the shipped dependencies import on their own
+        env:
+          PYTHONPATH: ${{ runner.temp }}/python_packages
+        run: |
+          python -s -c "import fastapi, starlette, uvicorn, sqlalchemy, alembic, psycopg2, pydantic, pydantic_settings, jwt, cryptography, openpyxl, defusedxml, azure.identity"
+          python -s -c "import jwt.algorithms as a; assert a.has_crypto, 'PyJWT needs the [crypto] extra for Entra RS256 tokens'"
+      - name: Package
+        run: |
+          python scripts/package-company-azure.py --output "$RUNNER_TEMP/$PACKAGE_NAME" \
+            --python-packages "$RUNNER_TEMP/python_packages"
+          cd "$RUNNER_TEMP" && sha256sum "$PACKAGE_NAME" | tee "$PACKAGE_NAME.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: company-package
+          path: |
+            ${{ runner.temp }}/${{ env.PACKAGE_NAME }}
+            ${{ runner.temp }}/${{ env.PACKAGE_NAME }}.sha256
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: database-upgrade-scripts
+          path: database/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Database version this release needs
+        run: |
+          set -euo pipefail
+          PYTHONPATH="$RUNNER_TEMP/python_packages" python -s scripts/generate-database-scripts.py --check
+          latest=$(basename "$(ls database/upgrades/*.sql | sort | tail -n 1)")
+          {
+            echo "## Database upgrade (manual)"
+            echo "This release needs the production database at version **${latest%%_*}** (\`$latest\`)."
+            echo
+            echo "1. A database administrator follows \`database/README.md\` (also in the **database-upgrade-scripts** artifact):"
+            echo "   checks the current version, runs only the newer scripts in order, then runs \`database/verify-schema.sql\` (every row OK)."
+            echo "2. When the database is at **${latest%%_*}**, approve **production-database**. If it already was, approve straight away."
+            echo "3. Then approve **production** to deploy the app."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  database:
+    # The pause for the manual database upgrade. Approving this environment confirms the
+    # production database is at the version shown in the build summary. Nothing runs here.
+    needs: build
+    runs-on:
+      group: cpaaustralia-private-runner-group
+      labels: cpaaustralia-private-linux-x64
+    timeout-minutes: 5
+    environment: production-database
+    steps:
+      - run: echo "Database upgrade confirmed by the production-database approver."
+
+  deploy:
+    needs: database
+    # GitHub-hosted runner with VNet injection: reaches the private endpoints and privatelink DNS.
+    runs-on:
+      group: cpaaustralia-private-runner-group
+      labels: cpaaustralia-private-linux-x64
+    timeout-minutes: 30
+    # Configure required reviewers and a main-only branch rule on this environment.
+    environment:
+      name: production
+      url: ${{ vars.APP_URL || 'https://hr-calibration.cpaaustralia.com.au' }}
+    permissions:
+      contents: read
+      id-token: write # OIDC federation to the deploy managed identity; no stored secret
+    env:
+      RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP || 'rg-hr-calib-prod-ae-01' }}
+      WEB_APP: ${{ vars.AZURE_WEBAPP_NAME || 'app-web-hr-calib-prod-ae-01' }}
+      APP_URL: ${{ vars.APP_URL || 'https://hr-calibration.cpaaustralia.com.au' }}
+    steps:
+      - name: Keep Azure CLI credentials in the job's temp directory
+        run: echo "AZURE_CONFIG_DIR=$RUNNER_TEMP/azure" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: company-package
+          path: ${{ runner.temp }}/package
+      - name: Verify package checksum
+        working-directory: ${{ runner.temp }}/package
+        run: sha256sum --check "$PACKAGE_NAME.sha256"
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }} # id-deploy-hr-calib-prod-ae-01
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Preflight - check Terraform-managed App Service configuration
+        # Read-only. Prints setting names only, plus the values of non-secret mode settings.
+        run: |
+          set -euo pipefail
+          fail=0
+          config=$(az webapp config show -g "$RESOURCE_GROUP" -n "$WEB_APP" \
+            --query "{fx:linuxFxVersion, cmd:appCommandLine}" -o tsv)
+          fx=$(cut -f1 <<<"$config"); cmd=$(cut -f2 <<<"$config")
+          [ "$fx" = "PYTHON|$PYTHON_VERSION" ] || { echo "::error::Runtime is '$fx'; expected PYTHON|$PYTHON_VERSION"; fail=1; }
+          [ "$cmd" = "bash /home/site/wwwroot/startup-company-azure.sh" ] || {
+            echo "::error::Startup command must be: bash /home/site/wwwroot/startup-company-azure.sh"; fail=1; }
+          [ "$(az webapp show -g "$RESOURCE_GROUP" -n "$WEB_APP" --query httpsOnly -o tsv)" = "true" ] || {
+            echo "::error::HTTPS Only must be enabled"; fail=1; }
+          names=$(az webapp config appsettings list -g "$RESOURCE_GROUP" -n "$WEB_APP" --query "[].name" -o tsv)
+          for required in DATABASE_URL DATABASE_AUTH DATABASE_ENTRA_CLIENT_ID \
+                          ENTRA_TENANT_ID ENTRA_AUDIENCE ENTRA_SPA_CLIENT_ID ENTRA_API_SCOPE CORS_ORIGINS; do
+            grep -qx "$required" <<<"$names" || { echo "::error::Missing app setting $required"; fail=1; }
+          done
+          setting() { az webapp config appsettings list -g "$RESOURCE_GROUP" -n "$WEB_APP" --query "[?name=='$1'].value | [0]" -o tsv; }
+          build=$(setting SCM_DO_BUILD_DURING_DEPLOYMENT)
+          [ "${build,,}" != "true" ] || { echo "::error::Set SCM_DO_BUILD_DURING_DEPLOYMENT=false; dependencies ship in the package"; fail=1; }
+          cors=$(setting CORS_ORIGINS)
+          [ "$cors" = "$APP_URL" ] || { echo "::error::CORS_ORIGINS is '$cors'; expected $APP_URL"; fail=1; }
+          dbauth=$(setting DATABASE_AUTH)
+          [ "$dbauth" = "entra_managed_identity" ] || {
+            echo "::error::DATABASE_AUTH is '$dbauth'; PostgreSQL is Entra-only, expected entra_managed_identity"; fail=1; }
+          exit $fail
+      - name: Deploy package
+        run: |
+          az webapp deploy -g "$RESOURCE_GROUP" -n "$WEB_APP" \
+            --src-path "$RUNNER_TEMP/package/$PACKAGE_NAME" --type zip --clean true --restart true --timeout 900000
+      # Off unless the repository/environment variable DEPLOY_SMOKE_TEST is 'true'. The custom
+      # domain's certificate is issued by CPA's internal CA (CPA-CA), which the runners don't
+      # trust, so curl fails with error 60 even when the app is healthy. Turn it back on once
+      # the runner can verify that certificate. Never "fix" this with curl -k/--insecure.
+      - name: Smoke test
+        if: vars.DEPLOY_SMOKE_TEST == 'true'
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 20); do
+            if curl --fail --silent --show-error --max-time 20 "$APP_URL/healthz" | grep -q '"ok"'; then break; fi
+            [ "$attempt" -lt 20 ] || {
+              echo "::error::$APP_URL/healthz did not become healthy. The app won't start until the database is at this release's version; check database/README.md and the app's log stream."
+              exit 1; }
+            sleep 15 # startup checks the database schema version before Uvicorn listens
+          done
+          echo "PASS: liveness"
+          curl --fail --silent --max-time 20 "$APP_URL/" | grep -q '/assets/' || { echo "::error::Frontend not served"; exit 1; }
+          echo "PASS: frontend served"
+          code=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 20 "$APP_URL/api/employees")
+          [ "$code" = "401" ] || [ "$code" = "403" ] || { echo "::error::Unauthenticated /api/employees returned $code"; exit 1; }
+          echo "PASS: unauthenticated employee access denied"
+      - name: Manual post-deployment checks (smoke test is off)
+        if: vars.DEPLOY_SMOKE_TEST != 'true'
+        run: |
+          echo "::warning::Automated smoke test is off (DEPLOY_SMOKE_TEST is not 'true'). Check the app by hand."
+          {
+            echo "## Check the deployment by hand"
+            echo "The automated smoke test is off. From a CPA computer:"
+            echo "1. \`$APP_URL/healthz\` shows \`{\"status\":\"ok\"}\`. If it doesn't, check the app's log stream: the app won't start until the database is at this release's version."
+            echo "2. \`$APP_URL/\` loads and you can sign in."
+            echo "3. \`$APP_URL/api/employees\`, opened directly without signing in to the API, is refused (401) and shows no employee data."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Sign out of Azure
+        if: always()
+        run: az logout || true
